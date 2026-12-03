@@ -241,7 +241,7 @@ class ProcessManager:
             # the server runs in its own session (it must not die with Isaac's signals); VLA_WATCH_PID makes it
             # stop itself if Isaac exits without Unload (scripts/watch_parent.py)
             self._server = ManagedProcess(f"{model.name} server", model.server_command(self.repo_root),
-                                          self.repo_root, logs / f"{model.name}_server.log",
+                                          self.repo_root, logs / f"{model.name}_server.log", env_keep=("OPENPI_DATA_HOME",),
                                           extra_env={"VLA_WATCH_PID": str(os.getpid())})
             try:
                 self._server.start()

@@ -8,6 +8,7 @@ import omni.appwindow
 import omni.ui as ui
 
 from .catalog import ModelSpec
+from .installer import ModelInstaller
 from .process_mgr import ModelState, ProcessManager
 
 _STATE_COLOR = {
@@ -31,7 +32,7 @@ def _enter_pressed() -> bool:
 
 
 class VlaSimWindow:
-    def __init__(self, models: list[ModelSpec], procs: ProcessManager,
+    def __init__(self, models: list[ModelSpec], procs: ProcessManager, installer: ModelInstaller | None,
                  on_instruction: Callable[[str], None], on_observe: Callable[[], None], status,
                  on_stop: Callable[[], None] = lambda: None, on_test_motion: Callable[[], None] = lambda: None,
                  on_reset: Callable[[], None] = lambda: None, on_randomize: Callable[[], None] = lambda: None,
@@ -40,6 +41,7 @@ class VlaSimWindow:
                  on_rescan_cameras: Callable[[], None] = lambda: None):
         self._models = models
         self._procs = procs
+        self._installer = installer
         self._on_instruction = on_instruction
         self._on_observe = on_observe
         self._on_stop = on_stop
@@ -75,7 +77,11 @@ class VlaSimWindow:
                                 "Load", clicked_fn=self._load,
                                 tooltip="Load the selected model (a different loaded model is unloaded first)")
                             self._unload_btn = ui.Button("Unload", clicked_fn=self._procs.unload)
-                        self._cache_state: dict[str, bool | None] = {}
+                        with ui.HStack(height=24, spacing=6):
+                            self._install_btn = ui.Button(
+                                "Install", width=110, clicked_fn=self._install,
+                                tooltip="Download the selected model's checkpoint now, so Load starts it without waiting")
+                            self._install_label = ui.Label("", word_wrap=True, style={"font_size": 13})
                         with ui.HStack(height=20):
                             ui.Label("Status", width=70)
                             self._status = ui.Label("")
@@ -179,6 +185,51 @@ class VlaSimWindow:
         if model:
             self._procs.switch(model)      # unloads a different loaded model first, then loads this one
 
+    def _install(self) -> None:
+        inst, model = self._installer, self._selected_model()
+        if inst is None or model is None:
+            return
+        if inst.busy and inst.model is not None and inst.model.name == model.name:
+            inst.cancel()                  # the button reads "Cancel" while this model installs
+        else:
+            inst.install(model)
+
+    def _refresh_install(self, sel: ModelSpec | None, loaded_name: str, st: ModelState) -> None:
+        inst = self._installer
+        installing = inst is not None and inst.busy and inst.model is not None
+        if sel is None or inst is None:
+            self._install_btn.visible, self._install_label.text = False, ""
+            return
+        self._install_btn.visible = True
+        if installing and inst.model.name == sel.name:
+            self._install_btn.text, self._install_btn.enabled = "Cancel install", True
+            self._install_label.text = inst.detail
+            self._install_label.set_style({"color": 0xFF33B5FF, "font_size": 13})
+            return
+        self._install_btn.text = "Install"
+        cached = sel.checkpoint_cached()
+        if cached:
+            self._install_btn.enabled = False
+            text, color = "✓ Installed", 0xFF4CC24C
+        elif cached is None or not inst.can_install(sel):
+            self._install_btn.enabled = False
+            text, color = "local checkpoint (nothing to install)", 0xFF9A9A9A
+        else:
+            loading_it = sel.name == loaded_name and st == ModelState.LOADING   # Load is downloading it already
+            self._install_btn.enabled = not installing and not loading_it
+            if sel.name in inst.failed:
+                text, color = inst.failed[sel.name], 0xFF4040E0
+            elif installing:
+                text, color = f"Not installed · waiting for {inst.model.name} to finish installing", 0xFF9A9A9A
+            elif loading_it:
+                text, color = "Not installed · downloading as part of Load", 0xFF33B5FF
+            else:
+                text, color = "Not installed (Load would download it first)", 0xFF9A9A9A
+        if not installing and inst.detail == "install cancelled" and not cached:
+            text = "Not installed · last install was cancelled"
+        self._install_label.text = text
+        self._install_label.set_style({"color": color, "font_size": 13})
+
     def _on_end_edit(self, _model) -> None:
         if _enter_pressed():
             self._send()
@@ -202,15 +253,13 @@ class VlaSimWindow:
 
         ready = st == ModelState.READY
         sel = self._selected_model()
-        if sel is not None:
-            if sel.name not in self._cache_state or (sel.name == name and ready and not self._cache_state[sel.name]):
-                self._cache_state[sel.name] = sel.checkpoint_cached()
-            c = self._cache_state[sel.name]
-            self._model_info.text = sel.description + ("" if c is None else
-                                                       " · downloaded" if c else " · downloads on first load")
+        self._model_info.text = sel.description if sel is not None else ""
+        self._refresh_install(sel, name, st)
+        installing_sel = (self._installer is not None and self._installer.busy and sel is not None
+                          and self._installer.model is not None and self._installer.model.name == sel.name)
         same = sel is not None and sel.name == name and st in (ModelState.LOADING, ModelState.READY)
         self._combo.enabled = st != ModelState.UNLOADING
-        self._load_btn.enabled = sel is not None and st != ModelState.UNLOADING and not same
+        self._load_btn.enabled = sel is not None and st != ModelState.UNLOADING and not same and not installing_sel
         self._unload_btn.enabled = st in (ModelState.LOADING, ModelState.READY, ModelState.FAILED)
         self._prompt.enabled = ready
         self._send_btn.enabled = ready

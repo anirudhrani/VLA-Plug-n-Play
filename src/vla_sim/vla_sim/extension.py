@@ -14,6 +14,7 @@ import yaml
 
 from .bridge_source import BridgeSource
 from .catalog import load_catalog
+from .installer import ModelInstaller
 from .process_mgr import ModelState, ProcessManager
 from .ui import VlaSimWindow
 
@@ -78,7 +79,8 @@ class VlaSimExtension(omni.ext.IExt):
             bridge_status=lambda: self.ros.bridge_status if self.ros else "",
             reset_bridge_status=lambda: self.ros.reset_bridge_status() if self.ros else None,
         )
-        self._window = VlaSimWindow(models, self.procs, on_instruction=self._on_instruction,
+        self.installer = ModelInstaller(self.repo_root, on_change=self._refresh)
+        self._window = VlaSimWindow(models, self.procs, installer=self.installer, on_instruction=self._on_instruction,
                                     on_observe=self.observe_once, status=self,
                                     on_stop=self.stop_episode, on_test_motion=self.test_motion,
                                     on_reset=self.reset_scene, on_randomize=self.randomize_objects,
@@ -500,3 +502,5 @@ class VlaSimExtension(omni.ext.IExt):
             setattr(self, name, None)
         if getattr(self, "procs", None):
             step("model processes", self.procs.shutdown)   # never leave a model server holding GPU memory
+        if getattr(self, "installer", None):
+            step("model install", self.installer.shutdown)
