@@ -102,9 +102,11 @@ def _kill_stale_bridges() -> list[int]:
 
 
 class ManagedProcess:
-    def __init__(self, name: str, cmd: list[str], cwd: Path, log_path: Path, env_keep: tuple[str, ...] = ()):
+    def __init__(self, name: str, cmd: list[str], cwd: Path, log_path: Path, env_keep: tuple[str, ...] = (),
+                 extra_env: dict[str, str] | None = None):
         self.name, self.cmd, self.cwd, self.log_path = name, cmd, cwd, log_path
         self.env_keep = env_keep
+        self.extra_env = extra_env or {}
         self.proc: subprocess.Popen | None = None
 
     def start(self) -> None:
@@ -112,7 +114,7 @@ class ManagedProcess:
         log = open(self.log_path, "w")
         carb.log_info(f"[vla_sim] starting {self.name}: {' '.join(self.cmd)} (log: {self.log_path})")
         self.proc = subprocess.Popen(
-            self.cmd, cwd=self.cwd, env=_clean_env(self.env_keep), stdin=subprocess.DEVNULL,
+            self.cmd, cwd=self.cwd, env={**_clean_env(self.env_keep), **self.extra_env}, stdin=subprocess.DEVNULL,
             stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
         )
         log.close()
@@ -236,8 +238,11 @@ class ProcessManager:
         if await loop.run_in_executor(None, _healthy, model.port):
             self.external = True
         else:
+            # the server runs in its own session (it must not die with Isaac's signals); VLA_WATCH_PID makes it
+            # stop itself if Isaac exits without Unload (scripts/watch_parent.py)
             self._server = ManagedProcess(f"{model.name} server", model.server_command(self.repo_root),
-                                          self.repo_root, logs / f"{model.name}_server.log")
+                                          self.repo_root, logs / f"{model.name}_server.log",
+                                          extra_env={"VLA_WATCH_PID": str(os.getpid())})
             try:
                 self._server.start()
             except OSError as e:

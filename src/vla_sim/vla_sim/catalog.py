@@ -20,6 +20,13 @@ class ModelSpec:
     def description(self) -> str:
         return self.raw.get("description", "")
 
+    @property
+    def image_slots(self) -> dict[str, dict]:
+        """Required image inputs, in order: {slot: {label, kind}} (configs/models.yaml `image_slots`)."""
+        slots = self.raw.get("image_slots") or {}
+        return {name: {"label": (spec or {}).get("label", name), "kind": (spec or {}).get("kind")}
+                for name, spec in slots.items()}
+
     def checkpoint_cached(self) -> bool | None:
         """True if the checkpoint is already in the local openpi cache (None: not a gs:// checkpoint)."""
         ck = self.raw.get("checkpoint", "")

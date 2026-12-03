@@ -50,6 +50,9 @@ class VlaSimExtension(omni.ext.IExt):
         self.record_enabled = False        # panel "Record" checkbox
         self.randomizer = None             # object pose randomization for the current scene
         self.rand_version = 0              # bumped when the object list changes (panel rebuilds its rows)
+        self.cam_inputs = None             # CameraInputs: scene camera per model image slot
+        self.cam_version = 0               # bumped when the camera list changes (panel rebuilds its rows)
+        self.cam_message = ""              # last camera error (shown in the Cameras section)
         self._rand_task: asyncio.Task | None = None
         self.last_recording = ""           # folder of the last recording, or a recorder message
         self.scene_name = "–"
@@ -79,7 +82,8 @@ class VlaSimExtension(omni.ext.IExt):
                                     on_observe=self.observe_once, status=self,
                                     on_stop=self.stop_episode, on_test_motion=self.test_motion,
                                     on_reset=self.reset_scene, on_randomize=self.randomize_objects,
-                                    on_restore=self.restore_objects, on_rescan=self.rescan_objects)
+                                    on_restore=self.restore_objects, on_rescan=self.rescan_objects,
+                                    on_set_camera=self.set_camera, on_rescan_cameras=self.rescan_cameras)
         self._tick_task = asyncio.ensure_future(self._tick())
         global _instance
         _instance = self
@@ -119,7 +123,10 @@ class VlaSimExtension(omni.ext.IExt):
             from .task import SuccessCheck
             self.task = SuccessCheck(chosen["task"])
         if self.ros is not None:
-            self.ros._cams = chosen["cameras"]   # frame ids
+            self.ros.set_cameras(chosen.get("cameras") or {})
+        from .cameras import CameraInputs
+        self.cam_inputs = CameraInputs(chosen)
+        self.rescan_cameras()
         if self.randomizer is not None:
             try:
                 self.randomizer.restore()
@@ -187,7 +194,9 @@ class VlaSimExtension(omni.ext.IExt):
         ep = self.scene.get("episode", {})
         rec = None
         app = omni.kit.app.get_app()
+        cam_map: dict[str, str] = {}
         try:
+            cam_map = self._apply_cameras(self.procs.model)
             # the bridge must have the new instruction before the first request goes out
             t0 = time.monotonic()
             while self.ros.instruction_ack != text:
@@ -219,6 +228,8 @@ class VlaSimExtension(omni.ext.IExt):
         except Exception as e:  # noqa: BLE001
             self.last_outcome = f"error: {e}"
             carb.log_error(f"[vla_sim] episode: {e}")
+            if self.executor is not None and not self.executor.running:
+                self.executor.status = f"not started: {e}"
         finally:
             if self.executor is not None:
                 self.executor.frame_hook = None
@@ -232,6 +243,7 @@ class VlaSimExtension(omni.ext.IExt):
                     {"open_loop_horizon": int(model.get("open_loop_horizon", 8)), "control_hz": hz,
                      "physics_steps_per_action": self.executor.steps_per_action,
                      "task_check": self.task.status if self.task else None,
+                     "cameras": cam_map,
                      "randomization": rand_info})
                 warn = f" ({rec.error})" if rec.error else ""
                 self.last_recording = f"saved {path.relative_to(self.repo_root)} · {rec.n_frames} frames{warn}"
@@ -278,10 +290,67 @@ class VlaSimExtension(omni.ext.IExt):
         if self.executor is None or self.episode_running:
             return
         from .executor import ScriptedSource, motion_test_chunks
+        try:
+            self._apply_cameras()
+        except Exception as e:  # noqa: BLE001
+            self.executor.status = f"not started: {e}"
+            self._refresh()
+            return
         chunks = motion_test_chunks()
         self.source = None
         self._episode_task = asyncio.ensure_future(self.executor.run(
             ScriptedSource(chunks), action_type="droid_joint_velocity", n_exec=8, max_steps=8 * len(chunks) + 1))
+
+    # -- camera inputs ------------------------------------------------------------------------------
+    def slot_model(self):
+        """Model whose image slots the panel shows: the loaded one, else the one selected in the dropdown."""
+        if self.procs.model is not None and self.procs.state != ModelState.NO_MODEL:
+            return self.procs.model
+        return self._window.selected_model() if self._window else None
+
+    def camera_slots(self, model=None) -> dict[str, dict]:
+        model = model if model is not None else self.slot_model()
+        if model is not None and model.image_slots:
+            return model.image_slots
+        return {name: {"label": name, "kind": None} for name in (self.scene.get("cameras") or {})}
+
+    def rescan_cameras(self) -> None:
+        if self.cam_inputs is None or self.episode_running:
+            return
+        try:
+            self.cam_inputs.scan()
+            self.cam_message = ""
+        except Exception as e:  # noqa: BLE001
+            self.cam_message = f"camera scan failed: {e}"
+            carb.log_error(f"[vla_sim] camera scan: {e}")
+        self.cam_version += 1
+        self._refresh()
+
+    def set_camera(self, slot: str, prim: str) -> None:
+        if self.cam_inputs is None or self.episode_running:
+            return
+        try:
+            self.cam_inputs.set(slot, prim)
+            self.cam_message = ""
+        except Exception as e:  # noqa: BLE001
+            self.cam_message = str(e)
+        self._refresh()
+
+    def _apply_cameras(self, model=None) -> dict[str, str]:
+        """Point capture + ROS image topics at the cameras chosen for the model's slots; returns {slot: prim}.
+        Raises if a required slot has no camera."""
+        if self.cam_inputs is None or self.sim is None:
+            raise RuntimeError("scene not ready")
+        try:
+            cams = self.cam_inputs.resolve(self.camera_slots(model))
+        except Exception as e:
+            self.cam_message = str(e)
+            raise
+        self.sim.set_cameras(cams)
+        if self.ros is not None:
+            self.ros.set_cameras(cams)
+        self.cam_message = ""
+        return {slot: c["prim"] for slot, c in cams.items()}
 
     # -- randomization -----------------------------------------------------------------------------
     @property
@@ -380,6 +449,7 @@ class VlaSimExtension(omni.ext.IExt):
         was_playing = tl.is_playing()
         t0 = time.perf_counter()
         try:
+            self._apply_cameras()
             obs = await self.sim.observe()
             self.obs_seq += 1
             self._request_wall[self.obs_seq] = time.monotonic()
@@ -398,27 +468,35 @@ class VlaSimExtension(omni.ext.IExt):
     def on_shutdown(self) -> None:
         global _instance
         _instance = None
-        self._stage_sub = None
-        if self._obs_task and not self._obs_task.done():
-            self._obs_task.cancel()
-        if getattr(self, "randomizer", None) is not None:
-            try:
-                self.randomizer.restore()   # leave no hidden session-layer overrides behind
-            except Exception:  # noqa: BLE001
-                pass
-        for t in (self._episode_task, self._reset_task, self._tick_task, getattr(self, "_rand_task", None)):
-            if t and not t.done():
-                t.cancel()
-        for io in (getattr(self, "task", None), getattr(self, "executor", None), getattr(self, "sim", None),
-                   getattr(self, "ros", None)):
-            if io is not None:
+        try:
+            self._shutdown_services()
+        finally:
+            # always close the panel: a leftover window with the same title draws into the new one (duplicated sections)
+            if self._window:
                 try:
-                    io.destroy()
-                except Exception as e:
-                    carb.log_warn(f"[vla_sim] shutdown: {e}")
-        self.sim = self.ros = self.executor = self.task = None
+                    self._window.destroy()
+                finally:
+                    self._window = None
+
+    def _shutdown_services(self) -> None:
+        """Every step runs even if an earlier one fails: a skipped step leaks work into the running Isaac
+        (e.g. a ROS connection still spinning every frame after the extension was reloaded)."""
+        def step(name, fn):
+            try:
+                fn()
+            except Exception as e:  # noqa: BLE001
+                carb.log_warn(f"[vla_sim] shutdown ({name}): {e}")
+
+        self._stage_sub = None
+        for t in (self._obs_task, self._episode_task, self._reset_task, self._tick_task,
+                  getattr(self, "_rand_task", None)):
+            step("cancel task", lambda t=t: t.cancel() if t and not t.done() else None)
+        if getattr(self, "randomizer", None) is not None:
+            step("randomizer", self.randomizer.restore)   # leave no hidden session-layer overrides behind
+        for name in ("task", "executor", "sim", "ros"):
+            io = getattr(self, name, None)
+            if io is not None:
+                step(name, io.destroy)
+            setattr(self, name, None)
         if getattr(self, "procs", None):
-            self.procs.shutdown()  # never leave a model server holding GPU memory
-        if self._window:
-            self._window.destroy()
-            self._window = None
+            step("model processes", self.procs.shutdown)   # never leave a model server holding GPU memory

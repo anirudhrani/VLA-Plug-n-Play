@@ -26,7 +26,8 @@ export GIT_LFS_SKIP_SMUDGE=1
 unset PYTHONPATH AMENT_PREFIX_PATH CMAKE_PREFIX_PATH COLCON_PREFIX_PATH ROS_PACKAGE_PATH
 
 cd "$OPENPI"
-exec uv run --no-sync scripts/serve_policy.py --port "$PORT" \
+# watch_parent.py stops the server when the process in VLA_WATCH_PID (Isaac, set by the VLA Sim panel) exits
+exec uv run --no-sync python "$ROOT/scripts/watch_parent.py" scripts/serve_policy.py --port "$PORT" \
     policy:checkpoint \
     --policy.config="$CONFIG" \
     --policy.dir="$CKPT"

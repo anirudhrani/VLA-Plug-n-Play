@@ -1,10 +1,11 @@
 """Episode recorder: smooth video of both cameras + what the model saw + a per-step log.
 
 One folder per episode, outputs/recordings/<YYYYmmdd-HHMMSS>_<scene>_<model>/:
-  video.mp4         exterior | wrist side by side, one frame per action (15 fps = real time), with a caption
-  model_inputs/     seq_NNNN.png: the two 224x224 images exactly as sent to the model for each request
+  video.mp4         the model's camera inputs side by side (slot order, e.g. exterior | wrist), one frame per
+                    action (15 fps = real time), with a caption
+  model_inputs/     seq_NNNN.png: the 224x224 images exactly as sent to the model for each request
   steps.npz         per action: step, sim time, joint positions, targets, raw action (+ joint names)
-  episode.json      scene, model, instruction, outcome, steps, latencies, chunk timing, paths
+  episode.json      scene, model, instruction, outcome, steps, latencies, chunk timing, cameras per slot, paths
 
 Frames go to a system `ffmpeg` process (H.264, yuv420p) from a background thread, so the episode loop
 never waits on encoding.
@@ -56,13 +57,12 @@ class Recorder:
 
     # -- video ------------------------------------------------------------------------------------
     def add_frame(self, images: dict[str, np.ndarray], step: int, sim_t: float, note: str = "") -> None:
-        """One video frame: cameras side by side (exo first), with a caption bar."""
+        """One video frame: the model's camera inputs side by side (slot order), with a caption bar."""
         panels = []
-        for name in ("exo", "wrist"):
-            if name in images:
-                im = Image.fromarray(images[name])
-                w = round(im.width * PANEL_H / im.height)
-                panels.append(im.resize((w, PANEL_H), Image.BILINEAR))
+        for img in images.values():
+            im = Image.fromarray(img)
+            w = round(im.width * PANEL_H / im.height)
+            panels.append(im.resize((w, PANEL_H), Image.BILINEAR))
         width = sum(p.width for p in panels)
         frame = Image.new("RGB", (width + width % 2, PANEL_H + 28), (20, 20, 20))
         x = 0
@@ -100,8 +100,8 @@ class Recorder:
 
     # -- model inputs -------------------------------------------------------------------------------
     def add_model_input(self, seq: int, images: dict[str, np.ndarray]) -> None:
-        pair = [resize_with_pad(images[n]) for n in ("exo", "wrist") if n in images]
-        Image.fromarray(np.concatenate(pair, axis=1)).save(self.dir / "model_inputs" / f"seq_{seq:04d}.png")
+        tiles = [resize_with_pad(img) for img in images.values()]
+        Image.fromarray(np.concatenate(tiles, axis=1)).save(self.dir / "model_inputs" / f"seq_{seq:04d}.png")
         self.n_inputs += 1
 
     # -- finish ------------------------------------------------------------------------------------

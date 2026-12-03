@@ -82,7 +82,7 @@ class CameraCapture:
         stage = omni.usd.get_context().get_stage()
         for name, c in self._cfg.items():
             if not stage.GetPrimAtPath(c["prim"]).IsValid():
-                raise RuntimeError(f"camera '{name}' not found at {c['prim']}; is sim/franka_workspace.usd open?")
+                raise RuntimeError(f"camera for '{name}' not found at {c['prim']} (press Rescan cameras)")
         root = stage.GetRootLayer()
         _remove_our_specs(root)  # leftovers from a session that saved mid-episode
         self._backup = Sdf.Layer.CreateAnonymous("vla_render_backup")
@@ -252,10 +252,18 @@ class JointReader:
 
 class SimIO:
     def __init__(self, scene_cfg: dict):
-        self.cameras = CameraCapture(scene_cfg["cameras"], scene_cfg.get("capture", {}).get("rt_subframes", 1))
+        self.rt_subframes = scene_cfg.get("capture", {}).get("rt_subframes", 1)
+        self.cameras = CameraCapture(scene_cfg.get("cameras") or {}, self.rt_subframes)
         self.joints = JointReader(scene_cfg["robot"])
         self._gizmos: dict | None = None  # viewport gizmo settings before capture started
         self._capture_on_play = None      # Replicator captureOnPlay before capture started
+
+    def set_cameras(self, cams: dict) -> None:
+        """Use these cameras ({name: {prim, resolution, ...}}) from the next capture on (not while capturing)."""
+        if self.cameras.is_open:
+            raise RuntimeError("cameras cannot change while a capture is open")
+        if cams != self.cameras._cfg:
+            self.cameras = CameraCapture(cams, self.rt_subframes)
 
     async def observe(self, keep_capture_open: bool = False) -> Observation:
         """Freeze the world (pause if playing), render fresh frames, read joints. Caller decides when to resume.

@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import array
 import asyncio
+import builtins
 import dataclasses
 import time
+import weakref
 from typing import Callable
 
 import numpy as np
@@ -23,6 +25,22 @@ from std_msgs.msg import Header, String
 from trajectory_msgs.msg import JointTrajectory
 
 from .sim_io import Observation
+
+
+import carb
+
+# Every live RosIO in this Isaac process. Kept in builtins because an extension reload re-imports this module
+# (a module-level registry would start empty); a new RosIO closes any older one still alive, so a reload whose
+# shutdown failed can never leave a second ROS node spinning every frame.
+_REGISTRY_KEY = "_vla_sim_live_ros_io"
+
+
+def _registry() -> "weakref.WeakSet":
+    reg = getattr(builtins, _REGISTRY_KEY, None)
+    if reg is None:
+        reg = weakref.WeakSet()
+        setattr(builtins, _REGISTRY_KEY, reg)
+    return reg
 
 
 RELIABLE = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE)
@@ -45,12 +63,21 @@ def _stamp(t: float) -> Time:
 
 class RosIO:
     def __init__(self, scene_cfg: dict, node_name: str = "vla_sim"):
+        for old in list(_registry()):
+            carb.log_warn("[vla_sim] closing a ROS connection left over from an earlier extension instance")
+            try:
+                old.destroy()
+            except Exception as e:  # noqa: BLE001
+                carb.log_warn(f"[vla_sim] could not close old ROS connection: {e}")
+        self._closed = False
+        self._spin_task = None
         self._cams = scene_cfg["cameras"]
         topics = scene_cfg["topics"]
         self._ctx = rclpy.Context()
         rclpy.init(context=self._ctx)
         self.node = rclpy.create_node(node_name, context=self._ctx)
-        self._img_pubs = {name: self.node.create_publisher(Image, c["topic"], 10) for name, c in self._cams.items()}
+        self._img_pubs: dict[str, object] = {}   # topic -> publisher (created on first use)
+        self.set_cameras(self._cams)
         self._joint_pub = self.node.create_publisher(JointState, topics["joint_states"], 10)
         self._grip_pub = self.node.create_publisher(JointState, topics["gripper"], 10)
         self._req_pub = self.node.create_publisher(Header, topics["request"], 10)
@@ -65,12 +92,19 @@ class RosIO:
         self._executor = SingleThreadedExecutor(context=self._ctx)
         self._executor.add_node(self.node)
         self._spin_task = asyncio.ensure_future(self._spin())
+        _registry().add(self)
 
     async def _spin(self) -> None:
-        """Process incoming ROS messages once per app update (callbacks run on Kit's main thread)."""
+        """Process incoming ROS messages once per app update (callbacks run on Kit's main thread).
+        Stops as soon as destroy() runs, even if cancelling this task failed."""
         app = omni.kit.app.get_app()
-        while self._ctx.ok():
-            self._executor.spin_once(timeout_sec=0)
+        while not self._closed and self._ctx.ok():
+            try:
+                self._executor.spin_once(timeout_sec=0)
+            except Exception as e:  # noqa: BLE001
+                if self._closed:
+                    break
+                carb.log_warn(f"[vla_sim] ROS spin: {e}")
             await app.next_update_async()
 
     def _on_chunk(self, msg: JointTrajectory) -> None:
@@ -93,6 +127,13 @@ class RosIO:
     def _on_ack(self, msg: String) -> None:
         self.instruction_ack = msg.data
 
+    def set_cameras(self, cams: dict) -> None:
+        """Image topics/frame ids per camera slot ({name: {topic, frame_id, ...}})."""
+        self._cams = cams
+        for c in cams.values():
+            if c["topic"] not in self._img_pubs:
+                self._img_pubs[c["topic"]] = self.node.create_publisher(Image, c["topic"], 10)
+
     def publish_instruction(self, text: str) -> None:
         self._instr_pub.publish(String(data=text))
 
@@ -107,7 +148,7 @@ class RosIO:
             msg.header = Header(stamp=stamp, frame_id=self._cams[name]["frame_id"])
             msg.height, msg.width, msg.encoding, msg.is_bigendian, msg.step = h, w, "rgb8", 0, w * 3
             msg.data = array.array("B", img.tobytes())
-            self._img_pubs[name].publish(msg)
+            self._img_pubs[self._cams[name]["topic"]].publish(msg)
 
         js = JointState()
         js.header = Header(stamp=stamp, frame_id="")
@@ -124,14 +165,19 @@ class RosIO:
         self._req_pub.publish(Header(stamp=stamp, frame_id=str(seq)))
 
     def destroy(self) -> None:
-        if self._spin_task and not self._spin_task.done():
-            self._spin_task.cancel()
-        try:
-            self._executor.shutdown(timeout_sec=0)
-        except Exception:
-            pass
-        try:
-            self.node.destroy_node()
-        finally:
-            if self._ctx.ok():
-                rclpy.shutdown(context=self._ctx)
+        """Idempotent; every step runs even if an earlier one fails."""
+        if self._closed:
+            return
+        self._closed = True
+        _registry().discard(self)
+        steps = (
+            lambda: self._spin_task.cancel() if self._spin_task and not self._spin_task.done() else None,
+            lambda: self._executor.shutdown(timeout_sec=0),
+            lambda: self.node.destroy_node(),
+            lambda: rclpy.shutdown(context=self._ctx) if self._ctx.ok() else None,
+        )
+        for fn in steps:
+            try:
+                fn()
+            except Exception as e:  # noqa: BLE001
+                carb.log_warn(f"[vla_sim] ROS shutdown: {e}")

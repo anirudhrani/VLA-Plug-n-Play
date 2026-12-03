@@ -57,12 +57,14 @@ def _image_to_np(msg: Image) -> np.ndarray:
 
 
 class BridgeNode(Node):
-    def __init__(self, args: argparse.Namespace, scene: dict):
+    def __init__(self, args: argparse.Namespace, scene: dict, image_slots: list[str]):
         super().__init__("vla_bridge")
         self.args = args
         self.adapter = adapters.get(args.adapter)
         topics = scene["topics"]
-        self.cam_topics = {name: c["topic"] for name, c in scene["cameras"].items()}  # exo, wrist
+        # one image topic per model image slot; same rule as the Isaac side (vla_sim/cameras.py slot_topic)
+        cams = scene.get("cameras") or {}
+        self.cam_topics = {slot: cams.get(slot, {}).get("topic", f"/vla/{slot}/image_raw") for slot in image_slots}
         self.parts = list(self.cam_topics) + ["joints", "gripper"]
 
         self._lock = threading.Lock()
@@ -175,7 +177,7 @@ class BridgeNode(Node):
             raise RuntimeError("no instruction yet (type one in the VLA Sim panel)")
         js, grip = obs["joints"], obs["gripper"]
         request = self.adapter.build_request(
-            _image_to_np(obs["exo"]), _image_to_np(obs["wrist"]), list(js.name), list(js.position),
+            {slot: _image_to_np(obs[slot]) for slot in self.cam_topics}, list(js.name), list(js.position),
             float(grip.position[0]), self._instruction,
         )
         t0 = time.perf_counter()
@@ -212,9 +214,10 @@ def main() -> None:
     args.adapter = args.adapter or model["adapter"]
     args.control_hz = args.control_hz or float(model.get("control_hz", 15))
     scene = yaml.safe_load(Path(args.scene).read_text())
+    image_slots = list(model.get("image_slots") or scene.get("cameras") or {})
 
     rclpy.init(args=ros_args)
-    node = BridgeNode(args, scene)
+    node = BridgeNode(args, scene, image_slots)
     try:
         rclpy.spin_until_future_complete(node, node.exit_future)
     except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):

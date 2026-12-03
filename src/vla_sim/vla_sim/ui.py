@@ -1,4 +1,4 @@
-"""VLA Sim panel: model dropdown + load/unload (Load switches models), instruction box, run controls."""
+"""VLA Sim panel: model dropdown + load/unload (Load switches models), camera inputs per model image slot, instruction box, run controls."""
 from __future__ import annotations
 
 from typing import Callable
@@ -35,7 +35,9 @@ class VlaSimWindow:
                  on_instruction: Callable[[str], None], on_observe: Callable[[], None], status,
                  on_stop: Callable[[], None] = lambda: None, on_test_motion: Callable[[], None] = lambda: None,
                  on_reset: Callable[[], None] = lambda: None, on_randomize: Callable[[], None] = lambda: None,
-                 on_restore: Callable[[], None] = lambda: None, on_rescan: Callable[[], None] = lambda: None):
+                 on_restore: Callable[[], None] = lambda: None, on_rescan: Callable[[], None] = lambda: None,
+                 on_set_camera: Callable[[str, str], None] = lambda s, p: None,
+                 on_rescan_cameras: Callable[[], None] = lambda: None):
         self._models = models
         self._procs = procs
         self._on_instruction = on_instruction
@@ -45,6 +47,9 @@ class VlaSimWindow:
         self._on_reset = on_reset
         self._on_randomize, self._on_restore, self._on_rescan = on_randomize, on_restore, on_rescan
         self._rand_version = -1
+        self._on_set_camera, self._on_rescan_cameras = on_set_camera, on_rescan_cameras
+        self._cam_key = None            # (model name, camera list version): rows are rebuilt when it changes
+        self._cam_combos: list = []
         self._status_src = status  # object exposing .last_obs
         self._prompt_sub = None
         self.window = ui.Window("VLA Sim", width=440, height=580)
@@ -78,6 +83,17 @@ class VlaSimWindow:
                             ui.Label("GPU", width=70)
                             self._gpu = ui.Label("–")
                         self._detail = ui.Label("", word_wrap=True, height=0, style={"color": 0xFF9A9A9A, "font_size": 13})
+
+                with ui.CollapsableFrame("Cameras", height=0):
+                    with ui.VStack(spacing=6, height=0):
+                        self._cam_header = ui.Label("", word_wrap=True, height=0, style={"font_size": 13})
+                        self._cam_rows = ui.Frame(height=0, build_fn=self._build_cam_rows)
+                        self._cam_warn = ui.Label("", word_wrap=True, height=0, style={"color": 0xFF33B5FF, "font_size": 13})
+                        with ui.HStack(height=24, spacing=6):
+                            self._cam_msg = ui.Label("", style={"color": 0xFF9A9A9A, "font_size": 13})
+                            self._cam_rescan_btn = ui.Button(
+                                "Rescan cameras", width=120, clicked_fn=lambda: self._on_rescan_cameras(),
+                                tooltip="Find the scene's cameras again (e.g. after adding one)")
 
                 with ui.CollapsableFrame("Instruction", height=0):
                     with ui.VStack(spacing=6, height=0):
@@ -151,6 +167,9 @@ class VlaSimWindow:
                             self._bridge_label = ui.Label("–", word_wrap=True, style={"font_size": 13})
 
     # -- actions ----------------------------------------------------------------------------
+    def selected_model(self) -> ModelSpec | None:
+        return self._selected_model()
+
     def _selected_model(self) -> ModelSpec | None:
         idx = self._combo.model.get_item_value_model().as_int
         return self._models[idx] if 0 <= idx < len(self._models) else None
@@ -215,6 +234,7 @@ class VlaSimWindow:
         self._rand_btn.enabled = has_objs and not busy
         self._restore_btn.enabled = has_objs and not busy
         self._rescan_btn.enabled = not busy
+        self._refresh_cameras(running)
         self._rand_msg.text = r.message if r else "–"
         for o, lbl in getattr(self, "_rand_offset_labels", []):
             dx, dy, dyaw = o.offset
@@ -229,6 +249,59 @@ class VlaSimWindow:
         self._obs_label.text = getattr(self._status_src, "last_obs", "–")
         self._chunk_label.text = getattr(self._status_src, "last_chunk", "–")
         self._bridge_label.text = getattr(self._status_src, "bridge_status", "") or "–"
+
+    def _build_cam_rows(self) -> None:
+        """One dropdown per required image slot of the model; every slot always has a camera (no 'none')."""
+        src = self._status_src
+        ci = getattr(src, "cam_inputs", None)
+        self._cam_combos = []
+        with ui.VStack(spacing=4, height=0):
+            if ci is None:
+                return
+            slots = src.camera_slots(self._slot_model())
+            if not ci.cameras:
+                ui.Label("No cameras in this scene: add one, then press Rescan cameras.", word_wrap=True,
+                         style={"color": 0xFF4040E0, "font_size": 13})
+                return
+            for slot, spec in slots.items():
+                current = ci.get(slot, spec.get("kind"))
+                idx = ci.cameras.index(current) if current in ci.cameras else 0
+                with ui.HStack(height=24, spacing=6):
+                    ui.Label(f"{spec.get('label', slot)}", width=70,
+                             tooltip=f"slot '{slot}' · expects a {spec.get('kind') or 'any'} camera · required")
+                    combo = ui.ComboBox(idx, *ci.cameras)
+                    combo.model.get_item_value_model().add_value_changed_fn(
+                        lambda m, sl=slot: self._on_set_camera(sl, ci.cameras[m.as_int]))
+                    self._cam_combos.append(combo)
+
+    def _slot_model(self) -> ModelSpec | None:
+        """The loaded model, else the one selected in the dropdown (its slots are shown before loading)."""
+        if self._procs.model is not None and self._procs.state != ModelState.NO_MODEL:
+            return self._procs.model
+        return self._selected_model()
+
+    def _refresh_cameras(self, busy: bool) -> None:
+        src = self._status_src
+        ci = getattr(src, "cam_inputs", None)
+        model = self._slot_model()
+        key = (model.name if model else None, getattr(src, "cam_version", 0))
+        if key != self._cam_key:
+            self._cam_key = key
+            self._cam_rows.rebuild()
+        if ci is None:
+            self._cam_header.text = "scene not ready"
+            return
+        slots = src.camera_slots(model)
+        loaded = self._procs.model is not None and self._procs.state != ModelState.NO_MODEL
+        who = (model.name + ("" if loaded else " (selected, not loaded)")) if model else "scene default"
+        self._cam_header.text = f"Image inputs for {who} · {len(slots)} required"
+        warns = ci.warnings(slots)
+        err = getattr(src, "cam_message", "")
+        self._cam_warn.text = "\n".join(([f"✖ {err}"] if err else []) + [f"⚠ {w}" for w in warns])
+        self._cam_msg.text = ci.message
+        for c in self._cam_combos:
+            c.enabled = not busy
+        self._cam_rescan_btn.enabled = not busy
 
     def _build_rand_rows(self) -> None:
         r = getattr(self._status_src, "randomizer", None)
